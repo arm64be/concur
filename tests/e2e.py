@@ -88,6 +88,7 @@ def main():
             rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
             tools = rpc("tools/list", {})["tools"]
             assert all(tool["securitySchemes"] == [{"type": "oauth2", "scopes": ["concur.full_access"]}] for tool in tools)
+            assert all("openWorldHint" in tool["annotations"] for tool in tools)
             meta = {"openai/session": "rust-e2e-chat", "openai/subject": "rust-e2e-user"}
             assert "environment_context" in json.dumps(rpc("tools/call", {"name": "concur_pair", "arguments": {"code": pairing_code, "alias": "studio"}, "_meta": meta}))
             assert str(workdir) in json.dumps(rpc("tools/call", {"name": "concur_exec_command", "arguments": {"machine": "studio", "cmd": "pwd"}, "_meta": meta}))

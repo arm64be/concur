@@ -736,6 +736,13 @@ fn string_value<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str>
         .ok_or_else(|| anyhow!("{name} is required"))
 }
 
+struct ToolHints {
+    read_only: bool,
+    destructive: bool,
+    open_world: bool,
+    idempotent: bool,
+}
+
 fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -743,54 +750,72 @@ fn tool_definitions() -> Vec<Value> {
             "Pair a Concur machine",
             "Pair a short-lived device code to this ChatGPT conversation under an alias and return its Codex-style environment context.",
             json!({ "type":"object", "properties": { "code": {"type":"string"}, "alias": {"type":"string"} }, "required":["code","alias"], "additionalProperties":false }),
-            false,
-            false,
-            false,
+            ToolHints {
+                read_only: false,
+                destructive: false,
+                open_world: true,
+                idempotent: false,
+            },
         ),
         tool(
             "concur_unpair",
             "Unpair a Concur machine",
             "Remove one machine alias from this ChatGPT conversation only.",
             json!({ "type":"object", "properties": { "alias": {"type":"string"} }, "required":["alias"], "additionalProperties":false }),
-            false,
-            true,
-            true,
+            ToolHints {
+                read_only: false,
+                destructive: true,
+                open_world: true,
+                idempotent: true,
+            },
         ),
         tool(
             "concur_list_paired",
             "List paired Concur machines",
             "List machine aliases paired to this ChatGPT conversation.",
             json!({ "type":"object", "properties": {}, "additionalProperties":false }),
-            true,
-            false,
-            true,
+            ToolHints {
+                read_only: true,
+                destructive: false,
+                open_world: false,
+                idempotent: true,
+            },
         ),
         tool(
             "concur_exec_command",
             "Run a command on a Concur machine",
             "Run a shell command with informed-consent full access, returning output or a session ID.",
             json!({ "type":"object", "properties": { "machine":{"type":"string"}, "cmd":{"type":"string"}, "workdir":{"type":"string"}, "shell":{"type":"string"}, "login":{"type":"boolean"}, "tty":{"type":"boolean"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","cmd"], "additionalProperties":false }),
-            false,
-            true,
-            false,
+            ToolHints {
+                read_only: false,
+                destructive: true,
+                open_world: true,
+                idempotent: false,
+            },
         ),
         tool(
             "concur_write_stdin",
             "Write to a Concur command session",
             "Write characters to or poll an ongoing command session on a paired machine.",
             json!({ "type":"object", "properties": { "machine":{"type":"string"}, "session_id":{"type":"number"}, "chars":{"type":"string"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","session_id"], "additionalProperties":false }),
-            false,
-            true,
-            false,
+            ToolHints {
+                read_only: false,
+                destructive: true,
+                open_world: true,
+                idempotent: false,
+            },
         ),
         tool(
             "concur_apply_patch",
             "Apply a Codex patch on a Concur machine",
             "Apply a Codex-compatible patch with informed-consent full filesystem access. workdir defaults to the agent startup directory.",
             json!({ "type":"object", "properties": { "machine":{"type":"string"}, "patch":{"type":"string"}, "workdir":{"type":"string"} }, "required":["machine","patch"], "additionalProperties":false }),
-            false,
-            true,
-            false,
+            ToolHints {
+                read_only: false,
+                destructive: true,
+                open_world: true,
+                idempotent: false,
+            },
         ),
     ]
 }
@@ -800,11 +825,9 @@ fn tool(
     title: &str,
     description: &str,
     input_schema: Value,
-    read_only: bool,
-    destructive: bool,
-    idempotent: bool,
+    hints: ToolHints,
 ) -> Value {
-    json!({ "name": name, "title": title, "description": description, "inputSchema": input_schema, "securitySchemes": [{ "type": "oauth2", "scopes": ["concur.full_access"] }], "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent } })
+    json!({ "name": name, "title": title, "description": description, "inputSchema": input_schema, "securitySchemes": [{ "type": "oauth2", "scopes": ["concur.full_access"] }], "annotations": { "readOnlyHint": hints.read_only, "destructiveHint": hints.destructive, "openWorldHint": hints.open_world, "idempotentHint": hints.idempotent } })
 }
 
 fn html_escape(value: &str) -> String {
