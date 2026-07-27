@@ -68,14 +68,15 @@ def main():
             verifier = "concur-rust-e2e-pkce-verifier-12345678901234567890"
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
             redirect = "http://localhost:9999/callback"
-            fields = {"client_id": "test-client", "redirect_uri": redirect, "state": "s", "code_challenge": challenge, "code_challenge_method": "S256", "api_key": API_KEY}
+            resource = base + "/mcp"
+            fields = {"client_id": "test-client", "redirect_uri": redirect, "state": "s", "code_challenge": challenge, "code_challenge_method": "S256", "resource": resource, "api_key": API_KEY}
             opener = urllib.request.build_opener(NoRedirect)
             try:
                 opener.open(urllib.request.Request(base + "/oauth/authorize", data=urllib.parse.urlencode(fields).encode(), headers={"content-type": "application/x-www-form-urlencoded"}))
             except urllib.error.HTTPError as response:
                 assert response.code == 303
                 code = urllib.parse.parse_qs(urllib.parse.urlparse(response.headers["location"]).query)["code"][0]
-            token = json.load(post(base + "/oauth/token", {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "code_verifier": verifier}))["access_token"]
+            token = json.load(post(base + "/oauth/token", {"grant_type": "authorization_code", "code": code, "redirect_uri": redirect, "code_verifier": verifier, "resource": resource}))["access_token"]
             counter = 0
             def rpc(method, params):
                 nonlocal counter
@@ -85,6 +86,8 @@ def main():
                 assert "error" not in response, response
                 return response["result"]
             rpc("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+            tools = rpc("tools/list", {})["tools"]
+            assert all(tool["securitySchemes"] == [{"type": "oauth2", "scopes": ["concur.full_access"]}] for tool in tools)
             meta = {"openai/session": "rust-e2e-chat", "openai/subject": "rust-e2e-user"}
             assert "environment_context" in json.dumps(rpc("tools/call", {"name": "concur_pair", "arguments": {"code": pairing_code, "alias": "studio"}, "_meta": meta}))
             assert str(workdir) in json.dumps(rpc("tools/call", {"name": "concur_exec_command", "arguments": {"machine": "studio", "cmd": "pwd"}, "_meta": meta}))

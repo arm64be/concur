@@ -85,12 +85,14 @@ struct Binding {
 #[derive(Clone)]
 struct TokenAuth {
     user_id: String,
+    resource: String,
     expires_at: chrono::DateTime<Utc>,
 }
 
 #[derive(Clone)]
 struct AuthCode {
     user_id: String,
+    resource: String,
     redirect_uri: String,
     challenge: Option<String>,
     expires_at: chrono::DateTime<Utc>,
@@ -139,7 +141,26 @@ fn api_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
 
 fn access_user(state: &AppState, headers: &HeaderMap) -> Option<TokenAuth> {
     let auth = state.access_tokens.get(bearer(headers)?)?.clone();
-    (auth.expires_at > Utc::now()).then_some(auth)
+    (auth.expires_at > Utc::now() && auth.resource == mcp_resource(state)).then_some(auth)
+}
+
+fn mcp_resource(state: &AppState) -> String {
+    format!("{}/mcp", state.public_base_url)
+}
+
+fn oauth_discovery_paths(public_base_url: &str) -> Result<(String, String)> {
+    let url = Url::parse(public_base_url).context("public base URL must be absolute")?;
+    let issuer_path = url.path().trim_end_matches('/');
+    Ok((
+        format!("/.well-known/oauth-authorization-server{issuer_path}"),
+        format!("/.well-known/oauth-protected-resource{issuer_path}/mcp"),
+    ))
+}
+
+fn protected_resource_metadata_url(state: &AppState) -> Result<String> {
+    let url = Url::parse(&state.public_base_url)?;
+    let (_, path) = oauth_discovery_paths(&state.public_base_url)?;
+    Ok(format!("{}://{}{}", url.scheme(), url.authority(), path))
 }
 
 fn hex_decode(input: &str) -> Option<Vec<u8>> {
@@ -258,13 +279,16 @@ struct AuthorizeForm {
     redirect_uri: String,
     state: Option<String>,
     code_challenge: Option<String>,
+    resource: Option<String>,
     api_key: String,
 }
 
 async fn authorize(State(state): State<Shared>, Form(form): Form<AuthorizeForm>) -> Response {
     let provided = sha256(&form.api_key);
     let expected = hex_decode(&state.config.auth.api_key_sha256).unwrap_or_default();
+    let resource = mcp_resource(&state);
     if !valid_redirect(&state, &form.redirect_uri)
+        || form.resource.as_deref().unwrap_or(&resource) != resource
         || provided.len() != expected.len()
         || !bool::from(provided.ct_eq(&expected))
     {
@@ -279,6 +303,7 @@ async fn authorize(State(state): State<Shared>, Form(form): Form<AuthorizeForm>)
         code.clone(),
         AuthCode {
             user_id: state.config.auth.user_id.clone(),
+            resource,
             redirect_uri: form.redirect_uri.clone(),
             challenge: form.code_challenge,
             expires_at: Utc::now() + Duration::minutes(5),
@@ -302,6 +327,7 @@ struct TokenForm {
     redirect_uri: Option<String>,
     code_verifier: Option<String>,
     refresh_token: Option<String>,
+    resource: Option<String>,
 }
 
 async fn oauth_token(State(state): State<Shared>, Form(form): Form<TokenForm>) -> Response {
@@ -315,6 +341,7 @@ async fn oauth_token(State(state): State<Shared>, Form(form): Form<TokenForm>) -
         };
         if stored.expires_at <= Utc::now()
             || Some(stored.redirect_uri.as_str()) != form.redirect_uri.as_deref()
+            || form.resource.as_deref().unwrap_or(&stored.resource) != stored.resource
         {
             return oauth_error("invalid_grant");
         }
@@ -328,6 +355,7 @@ async fn oauth_token(State(state): State<Shared>, Form(form): Form<TokenForm>) -
         }
         TokenAuth {
             user_id: stored.user_id,
+            resource: stored.resource,
             expires_at: Utc::now() + Duration::hours(1),
         }
     } else if form.grant_type == "refresh_token" {
@@ -350,8 +378,10 @@ async fn oauth_token(State(state): State<Shared>, Form(form): Form<TokenForm>) -
     state
         .access_tokens
         .insert(access_token.clone(), auth.clone());
-    state.refresh_tokens.insert(refresh_token.clone(), auth);
-    Json(json!({ "access_token": access_token, "token_type": "Bearer", "expires_in": 3600, "refresh_token": refresh_token, "scope": "concur.full_access" })).into_response()
+    state
+        .refresh_tokens
+        .insert(refresh_token.clone(), auth.clone());
+    Json(json!({ "access_token": access_token, "token_type": "Bearer", "expires_in": 3600, "refresh_token": refresh_token, "scope": "concur.full_access", "resource": auth.resource })).into_response()
 }
 
 fn oauth_error(name: &str) -> Response {
@@ -542,7 +572,19 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(body): Json<V
 
 fn unauthorized_mcp(state: &AppState) -> Response {
     let mut response = (StatusCode::UNAUTHORIZED, Json(json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Authentication required" }, "id": null }))).into_response();
-    response.headers_mut().insert("www-authenticate", HeaderValue::from_str(&format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"concur.full_access\"", state.public_base_url)).unwrap());
+    let metadata = protected_resource_metadata_url(state).unwrap_or_else(|_| {
+        format!(
+            "{}/.well-known/oauth-protected-resource",
+            state.public_base_url
+        )
+    });
+    response.headers_mut().insert(
+        "www-authenticate",
+        HeaderValue::from_str(&format!(
+            "Bearer resource_metadata=\"{metadata}\", scope=\"concur.full_access\""
+        ))
+        .unwrap(),
+    );
     response
 }
 
@@ -762,7 +804,7 @@ fn tool(
     destructive: bool,
     idempotent: bool,
 ) -> Value {
-    json!({ "name": name, "title": title, "description": description, "inputSchema": input_schema, "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent } })
+    json!({ "name": name, "title": title, "description": description, "inputSchema": input_schema, "securitySchemes": [{ "type": "oauth2", "scopes": ["concur.full_access"] }], "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent } })
 }
 
 fn html_escape(value: &str) -> String {
@@ -814,7 +856,9 @@ async fn main() -> Result<()> {
         oauth_clients: DashMap::new(),
         pending: DashMap::new(),
     });
-    let app = Router::new()
+    let (authorization_metadata_path, resource_metadata_path) =
+        oauth_discovery_paths(&state.public_base_url)?;
+    let mut app = Router::new()
         .route("/", get(root))
         .route("/healthz", get(health))
         .route(
@@ -834,8 +878,14 @@ async fn main() -> Result<()> {
         .route("/oauth/token", post(oauth_token))
         .route("/agent/register", post(agent_register))
         .route("/agent/ws", get(agent_ws))
-        .route("/mcp", get(mcp_get).post(mcp))
-        .with_state(state.clone());
+        .route("/mcp", get(mcp_get).post(mcp));
+    if authorization_metadata_path != "/.well-known/oauth-authorization-server" {
+        app = app.route(&authorization_metadata_path, get(authorization_server));
+    }
+    if resource_metadata_path != "/.well-known/oauth-protected-resource/mcp" {
+        app = app.route(&resource_metadata_path, get(protected_resource));
+    }
+    let app = app.with_state(state.clone());
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!(
         "Concur listening on {} (public {})",
@@ -870,6 +920,24 @@ fn discover_config(explicit: Option<PathBuf>, component: &str) -> Result<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_paths_insert_well_known_before_url_path() {
+        assert_eq!(
+            oauth_discovery_paths("https://dev.tsuku.re/concur-connector").unwrap(),
+            (
+                "/.well-known/oauth-authorization-server/concur-connector".into(),
+                "/.well-known/oauth-protected-resource/concur-connector/mcp".into(),
+            )
+        );
+        assert_eq!(
+            oauth_discovery_paths("http://127.0.0.1:8791").unwrap(),
+            (
+                "/.well-known/oauth-authorization-server".into(),
+                "/.well-known/oauth-protected-resource/mcp".into(),
+            )
+        );
+    }
 
     #[test]
     fn rejects_invalid_hash_config() {
