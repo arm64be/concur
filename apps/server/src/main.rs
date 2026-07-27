@@ -75,11 +75,17 @@ struct Pairing {
 }
 
 #[derive(Clone, Serialize)]
+struct EnrolledDevice {
+    alias: String,
+    device_id: String,
+    user_id: String,
+}
+
+#[derive(Clone, Serialize)]
 struct Binding {
     alias: String,
     device_id: String,
     user_id: String,
-    session: String,
 }
 
 #[derive(Clone)]
@@ -104,6 +110,7 @@ struct AppState {
     devices: DashMap<String, Device>,
     agent_tokens: DashMap<String, (String, String, chrono::DateTime<Utc>)>,
     pairings: DashMap<String, Pairing>,
+    enrolled_devices: DashMap<String, EnrolledDevice>,
     bindings: DashMap<String, Binding>,
     access_tokens: DashMap<String, TokenAuth>,
     refresh_tokens: DashMap<String, TokenAuth>,
@@ -133,7 +140,11 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn api_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
-    let provided = sha256(bearer(headers)?);
+    api_key_user(state, bearer(headers)?)
+}
+
+fn api_key_user(state: &AppState, api_key: &str) -> Option<String> {
+    let provided = sha256(api_key);
     let expected = hex_decode(&state.config.auth.api_key_sha256)?;
     (provided.len() == expected.len() && bool::from(provided.ct_eq(&expected)))
         .then(|| state.config.auth.user_id.clone())
@@ -173,13 +184,17 @@ fn hex_decode(input: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-fn binding_key(user: &str, session: &str, alias: &str) -> String {
-    format!("{user}\0{session}\0{}", alias.to_lowercase())
+fn device_key(user: &str, alias: &str) -> String {
+    format!("{user}\0{}", alias.to_lowercase())
 }
 
-fn session_from(params: &Value) -> Result<&str> {
-    params.get("_meta").and_then(|meta| meta.get("openai/session")).and_then(Value::as_str).filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("ChatGPT did not provide openai/session metadata; Concur pairings must be conversation-scoped."))
+fn valid_alias(alias: &str) -> bool {
+    !alias.is_empty()
+        && alias.len() <= 32
+        && alias
+            .chars()
+            .enumerate()
+            .all(|(i, ch)| ch.is_ascii_alphanumeric() || (i > 0 && matches!(ch, '_' | '-')))
 }
 
 fn valid_redirect(state: &AppState, uri: &str) -> bool {
@@ -200,6 +215,79 @@ async fn root(State(state): State<Shared>) -> Html<String> {
 
 async fn health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "concur", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+#[derive(Deserialize)]
+struct PairPageQuery {
+    code: Option<String>,
+}
+
+async fn pair_page(
+    State(state): State<Shared>,
+    Query(query): Query<PairPageQuery>,
+) -> Html<String> {
+    let code = query.code.unwrap_or_default();
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Enroll Concur machine</title><style>body{{font:16px system-ui;max-width:560px;margin:8vh auto;padding:24px}}input,button{{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:.5rem 0}}.warning{{background:#fff1d6;padding:16px;border-radius:8px}}</style></head><body><h1>Enroll this machine</h1><div class=\"warning\"><strong>Informed-consent full access</strong><p>Opening this machine from ChatGPT lets Concur run arbitrary commands and modify any file accessible to the local agent's operating-system user.</p></div><form method=\"post\" action=\"{}/pair\"><label>Device code<input name=\"code\" value=\"{}\" required autocomplete=\"one-time-code\"></label><label>Device name<input name=\"alias\" placeholder=\"workstation\" required pattern=\"[A-Za-z0-9][A-Za-z0-9_-]{{0,31}}\"></label><label>Concur API key<input name=\"api_key\" type=\"password\" required autocomplete=\"off\"></label><button type=\"submit\">I understand — enroll machine</button></form></body></html>",
+        html_escape(&state.public_base_url),
+        html_escape(&code)
+    ))
+}
+
+#[derive(Deserialize)]
+struct PairForm {
+    code: String,
+    alias: String,
+    api_key: String,
+}
+
+async fn enroll_device(State(state): State<Shared>, Form(form): Form<PairForm>) -> Response {
+    let Some(user_id) = api_key_user(&state, &form.api_key) else {
+        return (StatusCode::UNAUTHORIZED, "Invalid Concur API key").into_response();
+    };
+    if !valid_alias(&form.alias) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Device name must use 1-32 letters, numbers, '_' or '-'",
+        )
+            .into_response();
+    }
+    let code = form
+        .code
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_uppercase();
+    let Some((_, pairing)) = state.pairings.remove(&code) else {
+        return (StatusCode::BAD_REQUEST, "Device code is invalid or expired").into_response();
+    };
+    if pairing.expires_at <= Utc::now() || pairing.user_id != user_id {
+        return (StatusCode::BAD_REQUEST, "Device code is invalid or expired").into_response();
+    }
+    let Some(device) = state.devices.get(&pairing.device_id) else {
+        return (StatusCode::BAD_REQUEST, "The machine is unavailable").into_response();
+    };
+    if device.user_id != user_id {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "The machine has a different owner",
+        )
+            .into_response();
+    }
+    drop(device);
+    state.enrolled_devices.insert(
+        device_key(&user_id, &form.alias),
+        EnrolledDevice {
+            alias: form.alias.clone(),
+            device_id: pairing.device_id,
+            user_id,
+        },
+    );
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Machine enrolled</title><style>body{{font:16px system-ui;max-width:560px;margin:10vh auto;padding:24px}}code{{background:#eee;padding:.15em .35em;border-radius:4px}}</style></head><body><h1>Machine enrolled</h1><p>The device is available to Concur as <code>{}</code>.</p><p>In ChatGPT, ask Concur to open that machine under a conversation alias.</p></body></html>",
+        html_escape(&form.alias)
+    ))
+    .into_response()
 }
 
 async fn protected_resource(State(state): State<Shared>) -> Json<Value> {
@@ -451,7 +539,8 @@ async fn agent_register(
         "{}/agent/ws",
         state.public_base_url.replacen("http", "ws", 1)
     );
-    Json(json!({ "deviceId": request.device_id, "agentToken": agent_token, "pairingCode": pairing_code, "pairingExpiresAt": expires_at.to_rfc3339(), "websocketUrl": websocket_url })).into_response()
+    let pairing_url = format!("{}/pair?code={pairing_code}", state.public_base_url);
+    Json(json!({ "deviceId": request.device_id, "agentToken": agent_token, "pairingCode": pairing_code, "pairingExpiresAt": expires_at.to_rfc3339(), "pairingUrl": pairing_url, "websocketUrl": websocket_url })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -549,7 +638,7 @@ async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(body): Json<V
     }
     let result = match method {
         "initialize" => Ok(
-            json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": { "listChanged": false } }, "serverInfo": { "name": "concur", "version": env!("CARGO_PKG_VERSION") }, "instructions": "Concur attaches user-owned full-access machines to this ChatGPT conversation. Pair with concur_pair, use the returned alias as machine on execution calls, and treat its environment_context as the machine's execution environment. workdir is optional and defaults to the agent startup directory." }),
+            json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": { "listChanged": false } }, "serverInfo": { "name": "concur", "version": env!("CARGO_PKG_VERSION") }, "instructions": "Concur attaches user-owned full-access machines to this ChatGPT conversation. The user first enrolls a device through the URL printed by concur-agent. Call concur_open_machine once with that enrolled device name and a conversation alias, then reuse its connectionId and alias on every later call. Treat the returned environment_context as the machine's execution environment. workdir is optional and defaults to the agent startup directory." }),
         ),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
@@ -598,51 +687,37 @@ async fn call_tool(state: &Shared, user_id: &str, params: &Value) -> Result<Valu
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    let session = session_from(params)?;
     match name {
-        "concur_pair" => {
-            let code = string_value(&args, "code")?
-                .chars()
-                .filter(|ch| ch.is_ascii_alphanumeric())
-                .collect::<String>()
-                .to_uppercase();
+        "concur_open_machine" => {
+            let device_alias = string_value(&args, "device")?;
             let alias = string_value(&args, "alias")?;
-            if alias.len() > 32
-                || !alias
-                    .chars()
-                    .enumerate()
-                    .all(|(i, ch)| ch.is_ascii_alphanumeric() || (i > 0 && matches!(ch, '_' | '-')))
-            {
+            if !valid_alias(alias) {
                 bail!("alias must use 1-32 letters, numbers, '_' or '-'");
             }
-            let Some((_, pairing)) = state.pairings.remove(&code) else {
-                bail!("Pairing code is invalid or expired.");
-            };
-            if pairing.expires_at <= Utc::now() {
-                bail!("Pairing code is invalid or expired.");
-            }
-            if pairing.user_id != user_id {
-                bail!("This machine belongs to a different Concur user.");
-            }
+            let enrolled = state
+                .enrolled_devices
+                .get(&device_key(user_id, device_alias))
+                .map(|entry| entry.clone())
+                .ok_or_else(|| anyhow!("No enrolled device named '{device_alias}'. Open the enrollment URL printed by concur-agent first."))?;
             let device = state
                 .devices
-                .get(&pairing.device_id)
-                .ok_or_else(|| anyhow!("The paired machine is unavailable."))?;
+                .get(&enrolled.device_id)
+                .ok_or_else(|| anyhow!("The enrolled machine is unavailable."))?;
+            let connection_id = random_token(24);
             let binding = Binding {
                 alias: alias.into(),
-                device_id: pairing.device_id,
+                device_id: enrolled.device_id,
                 user_id: user_id.into(),
-                session: session.into(),
             };
-            state
-                .bindings
-                .insert(binding_key(user_id, session, alias), binding);
+            state.bindings.insert(connection_id.clone(), binding);
             let context = environment_context(alias, &device.environment);
             let mut structured = serde_json::to_value(&device.environment)?
                 .as_object()
                 .unwrap()
                 .clone();
+            structured.insert("device".into(), device_alias.into());
             structured.insert("alias".into(), alias.into());
+            structured.insert("connectionId".into(), connection_id.clone().into());
             structured.insert(
                 "status".into(),
                 if device.sender.is_some() {
@@ -654,34 +729,54 @@ async fn call_tool(state: &Shared, user_id: &str, params: &Value) -> Result<Valu
             );
             structured.insert("environmentContext".into(), context.clone().into());
             Ok(
-                json!({ "content": [{ "type": "text", "text": context }], "structuredContent": structured }),
+                json!({ "content": [{ "type": "text", "text": format!("Connection ID: {connection_id}\n\n{context}") }], "structuredContent": structured }),
             )
         }
         "concur_unpair" => {
-            let alias = string_value(&args, "alias")?;
+            let connection_id = string_value(&args, "connection_id")?;
             let removed = state
                 .bindings
-                .remove(&binding_key(user_id, session, alias))
-                .is_some();
-            tool_result(json!({ "alias": alias, "removed": removed }))
+                .get(connection_id)
+                .is_some_and(|binding| binding.user_id == user_id)
+                && state.bindings.remove(connection_id).is_some();
+            tool_result(json!({ "connectionId": connection_id, "removed": removed }))
         }
         "concur_list_paired" => {
-            let machines: Vec<Value> = state.bindings.iter().filter(|entry| entry.user_id == user_id && entry.session == session).map(|entry| {
-                let device = state.devices.get(&entry.device_id);
-                json!({ "alias": entry.alias, "status": if device.as_ref().and_then(|d| d.sender.as_ref()).is_some() { "available" } else { "offline" }, "environment": device.as_ref().map(|d| &d.environment) })
-            }).collect();
+            let connection_ids = args
+                .get("connection_ids")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("connection_ids is required"))?;
+            let machines: Vec<Value> = connection_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .filter_map(|connection_id| {
+                    let binding = state.bindings.get(connection_id)?;
+                    if binding.user_id != user_id {
+                        return None;
+                    }
+                    let device = state.devices.get(&binding.device_id);
+                    Some(json!({ "connectionId": connection_id, "alias": binding.alias, "status": if device.as_ref().and_then(|d| d.sender.as_ref()).is_some() { "available" } else { "offline" }, "environment": device.as_ref().map(|d| &d.environment) }))
+                })
+                .collect();
             tool_result(json!({ "machines": machines }))
         }
         "concur_exec_command" | "concur_write_stdin" | "concur_apply_patch" => {
+            let connection_id = string_value(&args, "connection_id")?;
             let machine = string_value(&args, "machine")?;
             let binding = state
                 .bindings
-                .get(&binding_key(user_id, session, machine))
+                .get(connection_id)
                 .map(|entry| entry.clone())
+                .filter(|entry| {
+                    entry.user_id == user_id && entry.alias.eq_ignore_ascii_case(machine)
+                })
                 .ok_or_else(|| {
-                    anyhow!("No machine '{machine}' is paired in this ChatGPT conversation.")
+                    anyhow!(
+                        "Connection is invalid, expired, or does not match machine '{machine}'."
+                    )
                 })?;
             let mut forwarded = args;
+            forwarded.remove("connection_id");
             forwarded.remove("machine");
             tool_result(dispatch(state, &binding, name, forwarded).await?)
         }
@@ -746,34 +841,34 @@ struct ToolHints {
 fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
-            "concur_pair",
-            "Pair a Concur machine",
-            "Pair a short-lived device code to this ChatGPT conversation under an alias and return its Codex-style environment context.",
-            json!({ "type":"object", "properties": { "code": {"type":"string"}, "alias": {"type":"string"} }, "required":["code","alias"], "additionalProperties":false }),
+            "concur_open_machine",
+            "Open an enrolled Concur machine",
+            "Open a machine already enrolled by its owner through the concur-agent browser URL. Return a conversation-scoped connectionId and Codex-style environment context. Reuse the connectionId on every later call.",
+            json!({ "type":"object", "properties": { "device": {"type":"string","description":"Device name chosen on the browser enrollment page."}, "alias": {"type":"string","description":"Machine alias to use in this conversation."} }, "required":["device","alias"], "additionalProperties":false }),
             ToolHints {
-                read_only: false,
+                read_only: true,
                 destructive: false,
-                open_world: true,
+                open_world: false,
                 idempotent: false,
             },
         ),
         tool(
             "concur_unpair",
             "Unpair a Concur machine",
-            "Remove one machine alias from this ChatGPT conversation only.",
-            json!({ "type":"object", "properties": { "alias": {"type":"string"} }, "required":["alias"], "additionalProperties":false }),
+            "Close one ephemeral machine connection from this ChatGPT conversation only. This does not remove browser enrollment.",
+            json!({ "type":"object", "properties": { "connection_id": {"type":"string"} }, "required":["connection_id"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
-                destructive: true,
-                open_world: true,
+                destructive: false,
+                open_world: false,
                 idempotent: true,
             },
         ),
         tool(
             "concur_list_paired",
             "List paired Concur machines",
-            "List machine aliases paired to this ChatGPT conversation.",
-            json!({ "type":"object", "properties": {}, "additionalProperties":false }),
+            "Validate and list machine connections already present in this conversation.",
+            json!({ "type":"object", "properties": { "connection_ids": {"type":"array","items":{"type":"string"}} }, "required":["connection_ids"], "additionalProperties":false }),
             ToolHints {
                 read_only: true,
                 destructive: false,
@@ -784,8 +879,8 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "concur_exec_command",
             "Run a command on a Concur machine",
-            "Run a shell command with informed-consent full access, returning output or a session ID.",
-            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "cmd":{"type":"string"}, "workdir":{"type":"string"}, "shell":{"type":"string"}, "login":{"type":"boolean"}, "tty":{"type":"boolean"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","cmd"], "additionalProperties":false }),
+            "Run a shell command with informed-consent full access, returning output or a session ID. Use the connectionId returned by concur_open_machine.",
+            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "cmd":{"type":"string"}, "workdir":{"type":"string"}, "shell":{"type":"string"}, "login":{"type":"boolean"}, "tty":{"type":"boolean"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["connection_id","machine","cmd"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
                 destructive: true,
@@ -796,8 +891,8 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "concur_write_stdin",
             "Write to a Concur command session",
-            "Write characters to or poll an ongoing command session on a paired machine.",
-            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "session_id":{"type":"number"}, "chars":{"type":"string"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","session_id"], "additionalProperties":false }),
+            "Write characters to or poll an ongoing command session on an open machine. Use the connectionId returned by concur_open_machine.",
+            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "session_id":{"type":"number"}, "chars":{"type":"string"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["connection_id","machine","session_id"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
                 destructive: true,
@@ -808,12 +903,12 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "concur_apply_patch",
             "Apply a Codex patch on a Concur machine",
-            "Apply a Codex-compatible patch with informed-consent full filesystem access. workdir defaults to the agent startup directory.",
-            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "patch":{"type":"string"}, "workdir":{"type":"string"} }, "required":["machine","patch"], "additionalProperties":false }),
+            "Apply a Codex-compatible patch with informed-consent full filesystem access. Use the connectionId returned by concur_open_machine. workdir defaults to the agent startup directory.",
+            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "patch":{"type":"string"}, "workdir":{"type":"string"} }, "required":["connection_id","machine","patch"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
                 destructive: true,
-                open_world: true,
+                open_world: false,
                 idempotent: false,
             },
         ),
@@ -872,6 +967,7 @@ async fn main() -> Result<()> {
         devices: DashMap::new(),
         agent_tokens: DashMap::new(),
         pairings: DashMap::new(),
+        enrolled_devices: DashMap::new(),
         bindings: DashMap::new(),
         access_tokens: DashMap::new(),
         refresh_tokens: DashMap::new(),
@@ -899,6 +995,7 @@ async fn main() -> Result<()> {
         .route("/oauth/register", post(oauth_register))
         .route("/oauth/authorize", get(authorize_page).post(authorize))
         .route("/oauth/token", post(oauth_token))
+        .route("/pair", get(pair_page).post(enroll_device))
         .route("/agent/register", post(agent_register))
         .route("/agent/ws", get(agent_ws))
         .route("/mcp", get(mcp_get).post(mcp));

@@ -2,8 +2,10 @@
 
 Concur connects a ChatGPT web conversation to a user-owned machine. A local
 agent makes an outbound WebSocket connection to the hosted Concur MCP server,
-then a short-lived code pairs that machine to one ChatGPT conversation under an
-alias.
+then prints a short-lived browser enrollment URL. The owner opens that URL,
+chooses a device name, and confirms enrollment with their Concur API key.
+ChatGPT can then open the enrolled device under an alias local to the current
+conversation.
 
 Concur is intentionally **informed-consent full access**. After the machine
 owner accepts the local warning, paired chats can run arbitrary commands and
@@ -12,12 +14,12 @@ Concur-side per-command approval prompts.
 
 ## Tools
 
-- `concur_pair(code, alias)`
-- `concur_unpair(alias)`
-- `concur_list_paired()`
-- `concur_exec_command(machine, cmd, workdir?, shell?, login?, tty?, yield_time_ms?, max_output_tokens?)`
-- `concur_write_stdin(machine, session_id, chars?, yield_time_ms?, max_output_tokens?)`
-- `concur_apply_patch(machine, patch, workdir?)`
+- `concur_open_machine(device, alias)` → `connectionId` and environment data
+- `concur_unpair(connection_id)`
+- `concur_list_paired(connection_ids)`
+- `concur_exec_command(connection_id, machine, cmd, workdir?, shell?, login?, tty?, yield_time_ms?, max_output_tokens?)`
+- `concur_write_stdin(connection_id, machine, session_id, chars?, yield_time_ms?, max_output_tokens?)`
+- `concur_apply_patch(connection_id, machine, patch, workdir?)`
 
 `workdir` defaults to the directory where `concur-agent` starts, or
 `agent.default_workdir` in its TOML configuration.
@@ -28,9 +30,11 @@ Concur-side per-command approval prompts.
 ChatGPT web -> HTTPS MCP/OAuth server -> relay -> outbound agent WebSocket
 ```
 
-Chat-scoped aliases use ChatGPT's `openai/session` MCP request metadata. The
-binding key is `(authenticated Concur user, ChatGPT session, alias)`, so an
-alias in one conversation does not leak into another.
+Device enrollment happens in the browser, outside model tool calls. Opening an
+enrolled device returns a random, opaque connection ID. ChatGPT must explicitly
+pass that ID and its chosen machine alias on later calls. This avoids relying on
+private ChatGPT request metadata and makes the conversation's machine context
+visible in the tool protocol itself.
 
 Users manage one Concur API key. The same key authenticates owned agents and is
 entered into the OAuth authorization page. The OAuth service exchanges it for
@@ -64,7 +68,10 @@ curl -fsSL https://raw.githubusercontent.com/arm64be/concur/main/config/concur-a
   -o "${XDG_CONFIG_HOME:-$HOME/.config}/concur/agent.toml"
 ```
 
-Edit `agent.toml`, then start `concur-agent` without arguments.
+Edit `agent.toml`, then start `concur-agent` without arguments. Open the printed
+enrollment URL, enter the API key, and choose a stable device name such as
+`workstation`. In ChatGPT, ask Concur to open that device under any conversation
+alias you want.
 
 ## Configuration locations
 
@@ -105,8 +112,8 @@ cargo build --release --workspace
 The agent defaults to the directory where it starts unless
 `agent.default_workdir` is set. When `agent.informed_consent` is false, startup
 explains the implications and requires the exact confirmation phrase before it
-registers or prints a pairing code. Setting it to true records that consent for
-unattended startup.
+registers or prints an enrollment URL. Setting it to true records that consent
+for unattended startup.
 
 ## ChatGPT web setup
 
@@ -131,8 +138,12 @@ Concur Rust code.
 ## Security notes
 
 - The agent only makes outbound connections.
-- Pairing codes expire after ten minutes and are single-use.
-- A machine can pair only to a ChatGPT connection authenticated as its owner.
+- Enrollment codes expire after ten minutes, are single-use, and are submitted
+  through the browser rather than exposed to a model tool.
+- A machine can be enrolled only by its owner using the same API key that
+  authenticated the agent.
+- Machine connections use random opaque IDs and do not depend on undocumented
+  ChatGPT session metadata.
 - API keys are compared by SHA-256 hash and are never committed.
 - OAuth codes are single-use and PKCE-verified.
 - This development server keeps sessions in memory; restarting it revokes all

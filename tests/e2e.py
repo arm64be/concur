@@ -62,9 +62,15 @@ def main():
             else:
                 raise RuntimeError("server did not become healthy")
             agent = subprocess.Popen([ROOT / "target/debug/concur-agent"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            enrollment_line = agent.stdout.readline().strip()
+            assert enrollment_line.startswith("Enrollment URL: "), enrollment_line
+            enrollment_url = enrollment_line.split(": ", 1)[1]
             pairing_line = agent.stdout.readline().strip()
-            assert pairing_line.startswith("Pairing code: "), pairing_line
+            assert pairing_line.startswith("Device code: "), pairing_line
             pairing_code = pairing_line.split(": ", 1)[1]
+            assert urllib.parse.parse_qs(urllib.parse.urlparse(enrollment_url).query)["code"] == [pairing_code]
+            enrollment = post(base + "/pair", {"code": pairing_code, "alias": "workstation", "api_key": API_KEY})
+            assert b"Machine enrolled" in enrollment.read()
             verifier = "concur-rust-e2e-pkce-verifier-12345678901234567890"
             challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
             redirect = "http://localhost:9999/callback"
@@ -89,14 +95,22 @@ def main():
             tools = rpc("tools/list", {})["tools"]
             assert all(tool["securitySchemes"] == [{"type": "oauth2", "scopes": ["concur.full_access"]}] for tool in tools)
             assert all("openWorldHint" in tool["annotations"] for tool in tools)
-            meta = {"openai/session": "rust-e2e-chat", "openai/subject": "rust-e2e-user"}
-            assert "environment_context" in json.dumps(rpc("tools/call", {"name": "concur_pair", "arguments": {"code": pairing_code, "alias": "studio"}, "_meta": meta}))
-            assert str(workdir) in json.dumps(rpc("tools/call", {"name": "concur_exec_command", "arguments": {"machine": "studio", "cmd": "pwd"}, "_meta": meta}))
+            definitions = {tool["name"]: tool for tool in tools}
+            assert definitions["concur_open_machine"]["annotations"]["readOnlyHint"] is True
+            assert definitions["concur_apply_patch"]["annotations"]["openWorldHint"] is False
+            assert definitions["concur_exec_command"]["annotations"]["openWorldHint"] is True
+            opened = rpc("tools/call", {"name": "concur_open_machine", "arguments": {"device": "workstation", "alias": "studio"}})
+            opened_json = json.dumps(opened)
+            assert "environment_context" in opened_json
+            connection_id = opened["structuredContent"]["connectionId"]
+            common = {"connection_id": connection_id, "machine": "studio"}
+            assert str(workdir) in json.dumps(rpc("tools/call", {"name": "concur_exec_command", "arguments": {**common, "cmd": "pwd"}}))
             patch = "*** Begin Patch\n*** Add File: proof.txt\n+rust end-to-end proof\n*** End Patch\n"
-            rpc("tools/call", {"name": "concur_apply_patch", "arguments": {"machine": "studio", "patch": patch}, "_meta": meta})
+            rpc("tools/call", {"name": "concur_apply_patch", "arguments": {**common, "patch": patch}})
             assert (workdir / "proof.txt").read_text() == "rust end-to-end proof\n"
-            assert "studio" in json.dumps(rpc("tools/call", {"name": "concur_list_paired", "arguments": {}, "_meta": meta}))
-            assert "studio" not in json.dumps(rpc("tools/call", {"name": "concur_list_paired", "arguments": {}, "_meta": {"openai/session": "other-chat"}}))
+            assert "studio" in json.dumps(rpc("tools/call", {"name": "concur_list_paired", "arguments": {"connection_ids": [connection_id]}}))
+            rpc("tools/call", {"name": "concur_unpair", "arguments": {"connection_id": connection_id}})
+            assert "studio" not in json.dumps(rpc("tools/call", {"name": "concur_list_paired", "arguments": {"connection_ids": [connection_id]}}))
             print("Rust Concur end-to-end test passed")
         finally:
             if agent is not None:

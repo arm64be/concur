@@ -349,7 +349,8 @@ async fn main() -> Result<()> {
     }
     let registration: RegistrationResponse = registration.json().await?;
     println!(
-        "Pairing code: {}\nExpires: {}\nDefault directory: {}",
+        "Enrollment URL: {}\nDevice code: {}\nExpires: {}\nDefault directory: {}",
+        registration.pairing_url,
         registration.pairing_code,
         registration.pairing_expires_at,
         cwd.display()

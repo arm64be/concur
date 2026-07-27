@@ -23,6 +23,7 @@ pub struct RegistrationResponse {
     pub agent_token: String,
     pub pairing_code: String,
     pub pairing_expires_at: String,
+    pub pairing_url: String,
     pub websocket_url: String,
 }
 
