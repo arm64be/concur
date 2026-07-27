@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import json
+import os
 import pathlib
 import socket
 import subprocess
@@ -35,13 +36,21 @@ def main():
     base = f"http://127.0.0.1:{port}"
     with tempfile.TemporaryDirectory(prefix="concur-rust-e2e-") as temporary:
         temp = pathlib.Path(temporary)
-        server_config = temp / "server.toml"
-        agent_config = temp / "agent.toml"
+        xdg_root = temp / "xdg"
+        config_dir = xdg_root / "concur"
+        config_dir.mkdir(parents=True)
+        server_config = config_dir / "server.toml"
+        agent_config = config_dir / "agent.toml"
         workdir = temp / "workspace"
         workdir.mkdir()
         server_config.write_text(f'''[server]\nbind = "127.0.0.1:{port}"\npublic_base_url = "{base}"\n[auth]\nuser_id = "test-user"\napi_key_sha256 = "{hashlib.sha256(API_KEY.encode()).hexdigest()}"\n''')
         agent_config.write_text(f'''[agent]\nserver_url = "{base}"\napi_key = "{API_KEY}"\ndefault_workdir = {json.dumps(str(workdir))}\nshell = "/bin/sh"\ninformed_consent = true\n''')
-        server = subprocess.Popen([ROOT / "target/debug/concur-server", "--config", server_config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        environment = os.environ.copy()
+        environment.pop("XDG_CONFIG_HOME", None)
+        environment.pop("XDG_CONFIG_DIRS", None)
+        environment["XDG_CONFIG_DIR"] = str(xdg_root)
+        environment["HOME"] = str(temp / "home")
+        server = subprocess.Popen([ROOT / "target/debug/concur-server"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         agent = None
         try:
             for _ in range(100):
@@ -52,7 +61,7 @@ def main():
                     time.sleep(0.05)
             else:
                 raise RuntimeError("server did not become healthy")
-            agent = subprocess.Popen([ROOT / "target/debug/concur-agent", "--config", agent_config], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            agent = subprocess.Popen([ROOT / "target/debug/concur-agent"], env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             pairing_line = agent.stdout.readline().strip()
             assert pairing_line.startswith("Pairing code: "), pairing_line
             pairing_code = pairing_line.split(": ", 1)[1]

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,6 +66,36 @@ pub fn environment_context(alias: &str, environment: &EnvironmentSnapshot) -> St
         xml_escape(&environment.current_date),
         xml_escape(&environment.timezone)
     )
+}
+
+/// Returns config paths in precedence order for a Concur component.
+///
+/// Concur supports the requested singular `XDG_CONFIG_DIR` in addition to the
+/// standard `XDG_CONFIG_HOME` and colon-separated `XDG_CONFIG_DIRS` variables.
+pub fn config_candidates(component: &str) -> Vec<PathBuf> {
+    let filename = format!("{component}.toml");
+    let mut candidates = Vec::new();
+    if let Some(root) = nonempty_env("XDG_CONFIG_HOME") {
+        candidates.push(PathBuf::from(root).join("concur").join(&filename));
+    }
+    if let Some(root) = nonempty_env("XDG_CONFIG_DIR") {
+        candidates.push(PathBuf::from(root).join("concur").join(&filename));
+    }
+    if let Some(home) = nonempty_env("HOME") {
+        candidates.push(PathBuf::from(home).join(".config/concur").join(&filename));
+    }
+    let system_roots = nonempty_env("XDG_CONFIG_DIRS").unwrap_or_else(|| "/etc/xdg".into());
+    for root in system_roots.split(':').filter(|root| !root.is_empty()) {
+        candidates.push(PathBuf::from(root).join("concur").join(&filename));
+    }
+    candidates.push(PathBuf::from(format!("concur-{component}.toml")));
+    let mut seen = HashSet::new();
+    candidates.retain(|path| seen.insert(path.clone()));
+    candidates
+}
+
+fn nonempty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]

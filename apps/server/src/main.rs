@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Duration, Utc};
 use clap::Parser;
-use concur_protocol::{EnvironmentSnapshot, RelayMessage, environment_context};
+use concur_protocol::{EnvironmentSnapshot, RelayMessage, config_candidates, environment_context};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
@@ -27,8 +27,9 @@ use uuid::Uuid;
 
 #[derive(Parser)]
 struct Cli {
-    #[arg(long, default_value = "concur-server.toml")]
-    config: PathBuf,
+    /// TOML config path; otherwise search the XDG and legacy default locations.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -793,7 +794,8 @@ fn read_config(path: &Path) -> Result<Config> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = read_config(&cli.config)?;
+    let config_path = discover_config(cli.config, "server")?;
+    let config = read_config(&config_path)?;
     let bind: std::net::SocketAddr = config
         .server
         .bind
@@ -842,6 +844,27 @@ async fn main() -> Result<()> {
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn discover_config(explicit: Option<PathBuf>, component: &str) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let candidates = config_candidates(component);
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "no Concur {component} config found; searched {}",
+                candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }
 
 #[cfg(test)]

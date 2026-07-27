@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Local;
 use clap::Parser;
-use concur_protocol::{EnvironmentSnapshot, RegistrationResponse, RelayMessage};
+use concur_protocol::{EnvironmentSnapshot, RegistrationResponse, RelayMessage, config_candidates};
 use dashmap::DashMap;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -21,8 +21,9 @@ const CONSENT: &str = "I UNDERSTAND CONCUR HAS FULL ACCESS";
 
 #[derive(Parser)]
 struct Cli {
-    #[arg(long, default_value = "concur-agent.toml")]
-    config: PathBuf,
+    /// TOML config path; otherwise search the XDG and legacy default locations.
+    #[arg(long)]
+    config: Option<PathBuf>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -306,7 +307,8 @@ fn environment(device_id: String, cwd: &Path, shell: &str) -> EnvironmentSnapsho
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let config = read_config(&cli.config)?;
+    let config_path = discover_config(cli.config, "agent")?;
+    let config = read_config(&config_path)?;
     confirm_full_access(config.agent.informed_consent)?;
     let cwd = config
         .agent
@@ -403,4 +405,25 @@ async fn main() -> Result<()> {
             .await?;
     }
     bail!("Concur relay disconnected")
+}
+
+fn discover_config(explicit: Option<PathBuf>, component: &str) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    let candidates = config_candidates(component);
+    candidates
+        .iter()
+        .find(|path| path.is_file())
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "no Concur {component} config found; searched {}",
+                candidates
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
 }

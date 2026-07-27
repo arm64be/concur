@@ -48,6 +48,38 @@ cargo test --workspace
 cargo build --workspace && python tests/e2e.py
 ```
 
+## Install the agent
+
+Install the latest agent directly from GitHub:
+
+```sh
+cargo install --git https://github.com/arm64be/concur.git concur-agent
+```
+
+Create its default configuration:
+
+```sh
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/concur"
+curl -fsSL https://raw.githubusercontent.com/arm64be/concur/main/config/concur-agent.example.toml \
+  -o "${XDG_CONFIG_HOME:-$HOME/.config}/concur/agent.toml"
+```
+
+Edit `agent.toml`, then start `concur-agent` without arguments.
+
+## Configuration locations
+
+`--config /path/to/file.toml` always takes precedence. Without it, each binary
+uses the first existing file below, in order:
+
+1. `$XDG_CONFIG_HOME/concur/agent.toml` or `server.toml`
+2. `$XDG_CONFIG_DIR/concur/agent.toml` or `server.toml`
+3. `$HOME/.config/concur/agent.toml` or `server.toml`
+4. Each `$XDG_CONFIG_DIRS` entry under `concur/`, defaulting to `/etc/xdg`
+5. `concur-agent.toml` or `concur-server.toml` in the current directory
+
+`XDG_CONFIG_DIR` is supported as a convenient singular override; the standard
+XDG variables are supported alongside it.
+
 Create an API key and its server-side hash:
 
 ```sh
