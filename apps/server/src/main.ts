@@ -30,6 +30,7 @@ type AuthCode = { userId: string; clientId: string; redirectUri: string; challen
 const port = Number(process.env.PORT ?? 8791);
 const host = process.env.HOST ?? "127.0.0.1";
 const publicBaseUrl = (process.env.PUBLIC_BASE_URL ?? `http://${host}:${port}`).replace(/\/$/, "");
+const publicHostname = new URL(publicBaseUrl).hostname;
 const resource = `${publicBaseUrl}/mcp`;
 const issuer = publicBaseUrl;
 const configuredApiKeyHash = process.env.CONCUR_API_KEY_SHA256 ?? "";
@@ -197,7 +198,10 @@ function validRedirect(uri: string): boolean {
   return allowed.some((prefix) => uri.startsWith(prefix));
 }
 
-const app = createMcpExpressApp();
+const app = createMcpExpressApp({
+  host,
+  allowedHosts: [...new Set([publicHostname, host, "127.0.0.1", "localhost", "::1"])],
+});
 app.use(express.urlencoded({ extended: false }));
 
 app.get("/", (_req, res) => res.type("html").send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Concur</title><style>body{font:16px system-ui;max-width:760px;margin:10vh auto;padding:24px;line-height:1.5}code{background:#eee;padding:.15em .35em;border-radius:4px}</style></head><body><h1>Concur</h1><p>Connect a ChatGPT web conversation to a user-owned machine with informed-consent full shell and filesystem access.</p><p>MCP endpoint: <code>${htmlEscape(resource)}</code></p><p><a href="https://github.com/arm64be/concur">Source code</a></p></body></html>`));
