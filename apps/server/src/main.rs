@@ -1,0 +1,859 @@
+use anyhow::{Context, Result, anyhow, bail};
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Form, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{Duration, Utc};
+use clap::Parser;
+use concur_protocol::{EnvironmentSnapshot, RelayMessage, environment_context};
+use dashmap::DashMap;
+use futures_util::{SinkExt, StreamExt};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use subtle::ConstantTimeEq;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::timeout;
+use url::Url;
+use uuid::Uuid;
+
+#[derive(Parser)]
+struct Cli {
+    #[arg(long, default_value = "concur-server.toml")]
+    config: PathBuf,
+}
+
+#[derive(Clone, Deserialize)]
+struct Config {
+    server: ServerConfig,
+    auth: AuthConfig,
+}
+
+#[derive(Clone, Deserialize)]
+struct ServerConfig {
+    bind: String,
+    public_base_url: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct AuthConfig {
+    user_id: String,
+    api_key_sha256: String,
+    #[serde(default = "default_redirects")]
+    allowed_redirect_prefixes: Vec<String>,
+}
+
+fn default_redirects() -> Vec<String> {
+    vec![
+        "https://chatgpt.com/connector/oauth/".into(),
+        "http://127.0.0.1:".into(),
+        "http://localhost:".into(),
+    ]
+}
+
+#[derive(Clone)]
+struct Device {
+    user_id: String,
+    environment: EnvironmentSnapshot,
+    sender: Option<mpsc::UnboundedSender<Message>>,
+}
+
+#[derive(Clone)]
+struct Pairing {
+    device_id: String,
+    user_id: String,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Clone, Serialize)]
+struct Binding {
+    alias: String,
+    device_id: String,
+    user_id: String,
+    session: String,
+}
+
+#[derive(Clone)]
+struct TokenAuth {
+    user_id: String,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct AuthCode {
+    user_id: String,
+    redirect_uri: String,
+    challenge: Option<String>,
+    expires_at: chrono::DateTime<Utc>,
+}
+
+struct AppState {
+    config: Config,
+    public_base_url: String,
+    devices: DashMap<String, Device>,
+    agent_tokens: DashMap<String, (String, String, chrono::DateTime<Utc>)>,
+    pairings: DashMap<String, Pairing>,
+    bindings: DashMap<String, Binding>,
+    access_tokens: DashMap<String, TokenAuth>,
+    refresh_tokens: DashMap<String, TokenAuth>,
+    auth_codes: DashMap<String, AuthCode>,
+    oauth_clients: DashMap<String, Vec<String>>,
+    pending: DashMap<String, oneshot::Sender<Result<Value, String>>>,
+}
+
+type Shared = Arc<AppState>;
+
+fn random_token(bytes: usize) -> String {
+    let mut value = vec![0_u8; bytes];
+    rand::rng().fill_bytes(&mut value);
+    URL_SAFE_NO_PAD.encode(value)
+}
+
+fn sha256(value: &str) -> Vec<u8> {
+    Sha256::digest(value.as_bytes()).to_vec()
+}
+
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+fn api_user(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let provided = sha256(bearer(headers)?);
+    let expected = hex_decode(&state.config.auth.api_key_sha256)?;
+    (provided.len() == expected.len() && bool::from(provided.ct_eq(&expected)))
+        .then(|| state.config.auth.user_id.clone())
+}
+
+fn access_user(state: &AppState, headers: &HeaderMap) -> Option<TokenAuth> {
+    let auth = state.access_tokens.get(bearer(headers)?)?.clone();
+    (auth.expires_at > Utc::now()).then_some(auth)
+}
+
+fn hex_decode(input: &str) -> Option<Vec<u8>> {
+    if !input.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..input.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&input[index..index + 2], 16).ok())
+        .collect()
+}
+
+fn binding_key(user: &str, session: &str, alias: &str) -> String {
+    format!("{user}\0{session}\0{}", alias.to_lowercase())
+}
+
+fn session_from(params: &Value) -> Result<&str> {
+    params.get("_meta").and_then(|meta| meta.get("openai/session")).and_then(Value::as_str).filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("ChatGPT did not provide openai/session metadata; Concur pairings must be conversation-scoped."))
+}
+
+fn valid_redirect(state: &AppState, uri: &str) -> bool {
+    state
+        .config
+        .auth
+        .allowed_redirect_prefixes
+        .iter()
+        .any(|prefix| uri.starts_with(prefix))
+}
+
+async fn root(State(state): State<Shared>) -> Html<String> {
+    Html(format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Concur</title><style>body{{font:16px system-ui;max-width:760px;margin:10vh auto;padding:24px;line-height:1.5}}code{{background:#eee;padding:.15em .35em;border-radius:4px}}</style></head><body><h1>Concur</h1><p>Connect a ChatGPT web conversation to a user-owned machine with informed-consent full shell and filesystem access.</p><p>MCP endpoint: <code>{}/mcp</code></p><p><a href=\"https://github.com/arm64be/concur\">Source code</a></p></body></html>",
+        html_escape(&state.public_base_url)
+    ))
+}
+
+async fn health() -> Json<Value> {
+    Json(json!({ "ok": true, "service": "concur", "version": env!("CARGO_PKG_VERSION") }))
+}
+
+async fn protected_resource(State(state): State<Shared>) -> Json<Value> {
+    let base = &state.public_base_url;
+    Json(
+        json!({ "resource": format!("{base}/mcp"), "authorization_servers": [base], "scopes_supported": ["concur.full_access"], "resource_documentation": format!("{base}/") }),
+    )
+}
+
+async fn authorization_server(State(state): State<Shared>) -> Json<Value> {
+    let base = &state.public_base_url;
+    Json(
+        json!({ "issuer": base, "authorization_endpoint": format!("{base}/oauth/authorize"), "token_endpoint": format!("{base}/oauth/token"), "registration_endpoint": format!("{base}/oauth/register"), "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"], "code_challenge_methods_supported": ["S256"], "token_endpoint_auth_methods_supported": ["none"], "scopes_supported": ["concur.full_access"] }),
+    )
+}
+
+#[derive(Deserialize)]
+struct RegistrationRequest {
+    redirect_uris: Vec<String>,
+}
+
+async fn oauth_register(
+    State(state): State<Shared>,
+    Json(request): Json<RegistrationRequest>,
+) -> Response {
+    let redirects: Vec<String> = request
+        .redirect_uris
+        .into_iter()
+        .filter(|uri| valid_redirect(&state, uri))
+        .collect();
+    if redirects.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_redirect_uri" })),
+        )
+            .into_response();
+    }
+    let client_id = format!("concur_client_{}", random_token(18));
+    state
+        .oauth_clients
+        .insert(client_id.clone(), redirects.clone());
+    (StatusCode::CREATED, Json(json!({ "client_id": client_id, "client_id_issued_at": Utc::now().timestamp(), "redirect_uris": redirects, "token_endpoint_auth_method": "none" }))).into_response()
+}
+
+async fn authorize_page(
+    State(state): State<Shared>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let redirect_uri = query.get("redirect_uri").map(String::as_str).unwrap_or("");
+    if !valid_redirect(&state, redirect_uri) {
+        return (StatusCode::BAD_REQUEST, "Invalid redirect URI").into_response();
+    }
+    let fields = [
+        "client_id",
+        "redirect_uri",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "scope",
+        "resource",
+    ]
+    .iter()
+    .map(|name| {
+        format!(
+            "<input type=\"hidden\" name=\"{name}\" value=\"{}\">",
+            html_escape(query.get(*name).map(String::as_str).unwrap_or(""))
+        )
+    })
+    .collect::<String>();
+    Html(format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Connect Concur</title><style>body{{font:16px system-ui;max-width:560px;margin:10vh auto;padding:24px}}input,button{{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:.5rem 0}}.warning{{background:#fff1d6;padding:16px;border-radius:8px}}</style></head><body><h1>Connect Concur</h1><div class=\"warning\"><strong>Full-access connection</strong><p>Concur lets this ChatGPT conversation run arbitrary commands and modify any file accessible to your operating-system user on paired machines.</p></div><form method=\"post\" action=\"{}/oauth/authorize\">{fields}<label>Concur API key<input name=\"api_key\" type=\"password\" required autocomplete=\"off\"></label><button type=\"submit\">I understand — connect Concur</button></form></body></html>", html_escape(&state.public_base_url))).into_response()
+}
+
+#[derive(Deserialize)]
+struct AuthorizeForm {
+    #[serde(rename = "client_id")]
+    _client_id: String,
+    redirect_uri: String,
+    state: Option<String>,
+    code_challenge: Option<String>,
+    api_key: String,
+}
+
+async fn authorize(State(state): State<Shared>, Form(form): Form<AuthorizeForm>) -> Response {
+    let provided = sha256(&form.api_key);
+    let expected = hex_decode(&state.config.auth.api_key_sha256).unwrap_or_default();
+    if !valid_redirect(&state, &form.redirect_uri)
+        || provided.len() != expected.len()
+        || !bool::from(provided.ct_eq(&expected))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "Invalid Concur API key or redirect URI",
+        )
+            .into_response();
+    }
+    let code = random_token(24);
+    state.auth_codes.insert(
+        code.clone(),
+        AuthCode {
+            user_id: state.config.auth.user_id.clone(),
+            redirect_uri: form.redirect_uri.clone(),
+            challenge: form.code_challenge,
+            expires_at: Utc::now() + Duration::minutes(5),
+        },
+    );
+    let mut target = match Url::parse(&form.redirect_uri) {
+        Ok(url) => url,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Invalid redirect URI").into_response(),
+    };
+    target.query_pairs_mut().append_pair("code", &code);
+    if let Some(value) = form.state {
+        target.query_pairs_mut().append_pair("state", &value);
+    }
+    Redirect::to(target.as_str()).into_response()
+}
+
+#[derive(Deserialize)]
+struct TokenForm {
+    grant_type: String,
+    code: Option<String>,
+    redirect_uri: Option<String>,
+    code_verifier: Option<String>,
+    refresh_token: Option<String>,
+}
+
+async fn oauth_token(State(state): State<Shared>, Form(form): Form<TokenForm>) -> Response {
+    let auth = if form.grant_type == "authorization_code" {
+        let Some((_, stored)) = form
+            .code
+            .as_deref()
+            .and_then(|code| state.auth_codes.remove(code))
+        else {
+            return oauth_error("invalid_grant");
+        };
+        if stored.expires_at <= Utc::now()
+            || Some(stored.redirect_uri.as_str()) != form.redirect_uri.as_deref()
+        {
+            return oauth_error("invalid_grant");
+        }
+        if let Some(challenge) = stored.challenge.as_deref() {
+            let actual = URL_SAFE_NO_PAD.encode(Sha256::digest(
+                form.code_verifier.as_deref().unwrap_or("").as_bytes(),
+            ));
+            if actual != challenge {
+                return oauth_error("invalid_grant");
+            }
+        }
+        TokenAuth {
+            user_id: stored.user_id,
+            expires_at: Utc::now() + Duration::hours(1),
+        }
+    } else if form.grant_type == "refresh_token" {
+        let Some(previous) = form
+            .refresh_token
+            .as_deref()
+            .and_then(|token| state.refresh_tokens.get(token).map(|entry| entry.clone()))
+        else {
+            return oauth_error("invalid_grant");
+        };
+        TokenAuth {
+            expires_at: Utc::now() + Duration::hours(1),
+            ..previous
+        }
+    } else {
+        return oauth_error("unsupported_grant_type");
+    };
+    let access_token = random_token(32);
+    let refresh_token = random_token(32);
+    state
+        .access_tokens
+        .insert(access_token.clone(), auth.clone());
+    state.refresh_tokens.insert(refresh_token.clone(), auth);
+    Json(json!({ "access_token": access_token, "token_type": "Bearer", "expires_in": 3600, "refresh_token": refresh_token, "scope": "concur.full_access" })).into_response()
+}
+
+fn oauth_error(name: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": name }))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRegistration {
+    device_id: String,
+    environment: EnvironmentSnapshot,
+}
+
+async fn agent_register(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<AgentRegistration>,
+) -> Response {
+    let Some(user_id) = api_user(&state, &headers) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_api_key" })),
+        )
+            .into_response();
+    };
+    if request.device_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_device" })),
+        )
+            .into_response();
+    }
+    state.devices.insert(
+        request.device_id.clone(),
+        Device {
+            user_id: user_id.clone(),
+            environment: request.environment,
+            sender: None,
+        },
+    );
+    let agent_token = random_token(32);
+    let mut code_bytes = [0_u8; 8];
+    rand::rng().fill_bytes(&mut code_bytes);
+    const CODE_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let pairing_code = code_bytes
+        .iter()
+        .map(|byte| CODE_ALPHABET[*byte as usize % CODE_ALPHABET.len()] as char)
+        .collect::<String>();
+    let expires_at = Utc::now() + Duration::minutes(10);
+    state.agent_tokens.insert(
+        agent_token.clone(),
+        (
+            request.device_id.clone(),
+            user_id.clone(),
+            Utc::now() + Duration::hours(24),
+        ),
+    );
+    state.pairings.insert(
+        pairing_code.clone(),
+        Pairing {
+            device_id: request.device_id.clone(),
+            user_id,
+            expires_at,
+        },
+    );
+    let websocket_url = format!(
+        "{}/agent/ws",
+        state.public_base_url.replacen("http", "ws", 1)
+    );
+    Json(json!({ "deviceId": request.device_id, "agentToken": agent_token, "pairingCode": pairing_code, "pairingExpiresAt": expires_at.to_rfc3339(), "websocketUrl": websocket_url })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AgentWsQuery {
+    token: String,
+}
+
+async fn agent_ws(
+    State(state): State<Shared>,
+    Query(query): Query<AgentWsQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let Some(registration) = state
+        .agent_tokens
+        .get(&query.token)
+        .map(|entry| entry.clone())
+    else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if registration.2 <= Utc::now() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    upgrade
+        .on_upgrade(move |socket| websocket_session(state, socket, registration.0, registration.1))
+        .into_response()
+}
+
+async fn websocket_session(state: Shared, socket: WebSocket, device_id: String, user_id: String) {
+    let (mut sink, mut stream) = socket.split();
+    let (sender, mut outgoing) = mpsc::unbounded_channel();
+    if let Some(mut device) = state.devices.get_mut(&device_id) {
+        if device.user_id != user_id {
+            return;
+        }
+        device.sender = Some(sender);
+    } else {
+        return;
+    }
+    let forwarding = tokio::spawn(async move {
+        while let Some(message) = outgoing.recv().await {
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    });
+    while let Some(Ok(Message::Text(text))) = stream.next().await {
+        let Ok(message) = serde_json::from_str::<RelayMessage>(&text) else {
+            continue;
+        };
+        match message {
+            RelayMessage::Hello { environment } => {
+                if let Some(mut device) = state.devices.get_mut(&device_id) {
+                    device.environment = environment;
+                }
+            }
+            RelayMessage::Result {
+                request_id,
+                ok,
+                result,
+                error,
+            } => {
+                if let Some((_, waiting)) = state.pending.remove(&request_id) {
+                    let _ = waiting.send(if ok {
+                        Ok(result.unwrap_or(Value::Null))
+                    } else {
+                        Err(error.unwrap_or_else(|| "agent execution failed".into()))
+                    });
+                }
+            }
+            RelayMessage::Execute { .. } => {}
+        }
+    }
+    if let Some(mut device) = state.devices.get_mut(&device_id) {
+        device.sender = None;
+    }
+    forwarding.abort();
+}
+
+async fn mcp_get(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    if access_user(&state, &headers).is_none() {
+        unauthorized_mcp(&state)
+    } else {
+        StatusCode::METHOD_NOT_ALLOWED.into_response()
+    }
+}
+
+async fn mcp(State(state): State<Shared>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    let Some(auth) = access_user(&state, &headers) else {
+        return unauthorized_mcp(&state);
+    };
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    if method.starts_with("notifications/") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let result = match method {
+        "initialize" => Ok(
+            json!({ "protocolVersion": "2025-06-18", "capabilities": { "tools": { "listChanged": false } }, "serverInfo": { "name": "concur", "version": env!("CARGO_PKG_VERSION") }, "instructions": "Concur attaches user-owned full-access machines to this ChatGPT conversation. Pair with concur_pair, use the returned alias as machine on execution calls, and treat its environment_context as the machine's execution environment. workdir is optional and defaults to the agent startup directory." }),
+        ),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => match call_tool(
+            &state,
+            &auth.user_id,
+            body.get("params").unwrap_or(&Value::Null),
+        )
+        .await
+        {
+            Ok(value) => Ok(value),
+            Err(error) => Ok(
+                json!({ "content": [{ "type": "text", "text": error.to_string() }], "isError": true }),
+            ),
+        },
+        _ => Err(anyhow!("method not found: {method}")),
+    };
+    Json(match result { Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }), Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32603, "message": error.to_string() } }) }).into_response()
+}
+
+fn unauthorized_mcp(state: &AppState) -> Response {
+    let mut response = (StatusCode::UNAUTHORIZED, Json(json!({ "jsonrpc": "2.0", "error": { "code": -32001, "message": "Authentication required" }, "id": null }))).into_response();
+    response.headers_mut().insert("www-authenticate", HeaderValue::from_str(&format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"concur.full_access\"", state.public_base_url)).unwrap());
+    response
+}
+
+async fn call_tool(state: &Shared, user_id: &str, params: &Value) -> Result<Value> {
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("tool name is required"))?;
+    let args = params
+        .get("arguments")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let session = session_from(params)?;
+    match name {
+        "concur_pair" => {
+            let code = string_value(&args, "code")?
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_uppercase();
+            let alias = string_value(&args, "alias")?;
+            if alias.len() > 32
+                || !alias
+                    .chars()
+                    .enumerate()
+                    .all(|(i, ch)| ch.is_ascii_alphanumeric() || (i > 0 && matches!(ch, '_' | '-')))
+            {
+                bail!("alias must use 1-32 letters, numbers, '_' or '-'");
+            }
+            let Some((_, pairing)) = state.pairings.remove(&code) else {
+                bail!("Pairing code is invalid or expired.");
+            };
+            if pairing.expires_at <= Utc::now() {
+                bail!("Pairing code is invalid or expired.");
+            }
+            if pairing.user_id != user_id {
+                bail!("This machine belongs to a different Concur user.");
+            }
+            let device = state
+                .devices
+                .get(&pairing.device_id)
+                .ok_or_else(|| anyhow!("The paired machine is unavailable."))?;
+            let binding = Binding {
+                alias: alias.into(),
+                device_id: pairing.device_id,
+                user_id: user_id.into(),
+                session: session.into(),
+            };
+            state
+                .bindings
+                .insert(binding_key(user_id, session, alias), binding);
+            let context = environment_context(alias, &device.environment);
+            let mut structured = serde_json::to_value(&device.environment)?
+                .as_object()
+                .unwrap()
+                .clone();
+            structured.insert("alias".into(), alias.into());
+            structured.insert(
+                "status".into(),
+                if device.sender.is_some() {
+                    "available"
+                } else {
+                    "offline"
+                }
+                .into(),
+            );
+            structured.insert("environmentContext".into(), context.clone().into());
+            Ok(
+                json!({ "content": [{ "type": "text", "text": context }], "structuredContent": structured }),
+            )
+        }
+        "concur_unpair" => {
+            let alias = string_value(&args, "alias")?;
+            let removed = state
+                .bindings
+                .remove(&binding_key(user_id, session, alias))
+                .is_some();
+            tool_result(json!({ "alias": alias, "removed": removed }))
+        }
+        "concur_list_paired" => {
+            let machines: Vec<Value> = state.bindings.iter().filter(|entry| entry.user_id == user_id && entry.session == session).map(|entry| {
+                let device = state.devices.get(&entry.device_id);
+                json!({ "alias": entry.alias, "status": if device.as_ref().and_then(|d| d.sender.as_ref()).is_some() { "available" } else { "offline" }, "environment": device.as_ref().map(|d| &d.environment) })
+            }).collect();
+            tool_result(json!({ "machines": machines }))
+        }
+        "concur_exec_command" | "concur_write_stdin" | "concur_apply_patch" => {
+            let machine = string_value(&args, "machine")?;
+            let binding = state
+                .bindings
+                .get(&binding_key(user_id, session, machine))
+                .map(|entry| entry.clone())
+                .ok_or_else(|| {
+                    anyhow!("No machine '{machine}' is paired in this ChatGPT conversation.")
+                })?;
+            let mut forwarded = args;
+            forwarded.remove("machine");
+            tool_result(dispatch(state, &binding, name, forwarded).await?)
+        }
+        _ => bail!("unknown tool {name}"),
+    }
+}
+
+async fn dispatch(
+    state: &Shared,
+    binding: &Binding,
+    tool: &str,
+    args: Map<String, Value>,
+) -> Result<Value> {
+    let sender = state
+        .devices
+        .get(&binding.device_id)
+        .and_then(|device| device.sender.clone())
+        .ok_or_else(|| anyhow!("Machine '{}' is offline.", binding.alias))?;
+    let request_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel();
+    state.pending.insert(request_id.clone(), tx);
+    sender
+        .send(Message::Text(
+            serde_json::to_string(&RelayMessage::Execute {
+                request_id: request_id.clone(),
+                tool: tool.into(),
+                args,
+            })?
+            .into(),
+        ))
+        .map_err(|_| anyhow!("Machine '{}' is offline.", binding.alias))?;
+    match timeout(std::time::Duration::from_secs(60), rx).await {
+        Ok(Ok(Ok(value))) => Ok(value),
+        Ok(Ok(Err(error))) => bail!(error),
+        _ => {
+            state.pending.remove(&request_id);
+            bail!("{tool} timed out after 60 seconds");
+        }
+    }
+}
+
+fn tool_result(value: Value) -> Result<Value> {
+    Ok(
+        json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value)? }], "structuredContent": value }),
+    )
+}
+
+fn string_value<'a>(args: &'a Map<String, Value>, name: &str) -> Result<&'a str> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow!("{name} is required"))
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        tool(
+            "concur_pair",
+            "Pair a Concur machine",
+            "Pair a short-lived device code to this ChatGPT conversation under an alias and return its Codex-style environment context.",
+            json!({ "type":"object", "properties": { "code": {"type":"string"}, "alias": {"type":"string"} }, "required":["code","alias"], "additionalProperties":false }),
+            false,
+            false,
+            false,
+        ),
+        tool(
+            "concur_unpair",
+            "Unpair a Concur machine",
+            "Remove one machine alias from this ChatGPT conversation only.",
+            json!({ "type":"object", "properties": { "alias": {"type":"string"} }, "required":["alias"], "additionalProperties":false }),
+            false,
+            true,
+            true,
+        ),
+        tool(
+            "concur_list_paired",
+            "List paired Concur machines",
+            "List machine aliases paired to this ChatGPT conversation.",
+            json!({ "type":"object", "properties": {}, "additionalProperties":false }),
+            true,
+            false,
+            true,
+        ),
+        tool(
+            "concur_exec_command",
+            "Run a command on a Concur machine",
+            "Run a shell command with informed-consent full access, returning output or a session ID.",
+            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "cmd":{"type":"string"}, "workdir":{"type":"string"}, "shell":{"type":"string"}, "login":{"type":"boolean"}, "tty":{"type":"boolean"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","cmd"], "additionalProperties":false }),
+            false,
+            true,
+            false,
+        ),
+        tool(
+            "concur_write_stdin",
+            "Write to a Concur command session",
+            "Write characters to or poll an ongoing command session on a paired machine.",
+            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "session_id":{"type":"number"}, "chars":{"type":"string"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["machine","session_id"], "additionalProperties":false }),
+            false,
+            true,
+            false,
+        ),
+        tool(
+            "concur_apply_patch",
+            "Apply a Codex patch on a Concur machine",
+            "Apply a Codex-compatible patch with informed-consent full filesystem access. workdir defaults to the agent startup directory.",
+            json!({ "type":"object", "properties": { "machine":{"type":"string"}, "patch":{"type":"string"}, "workdir":{"type":"string"} }, "required":["machine","patch"], "additionalProperties":false }),
+            false,
+            true,
+            false,
+        ),
+    ]
+}
+
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    input_schema: Value,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+) -> Value {
+    json!({ "name": name, "title": title, "description": description, "inputSchema": input_schema, "annotations": { "readOnlyHint": read_only, "destructiveHint": destructive, "idempotentHint": idempotent } })
+}
+
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn read_config(path: &Path) -> Result<Config> {
+    let contents =
+        std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
+    let mut config: Config =
+        toml::from_str(&contents).with_context(|| format!("parse config {}", path.display()))?;
+    config.server.public_base_url = config
+        .server
+        .public_base_url
+        .trim_end_matches('/')
+        .to_owned();
+    if hex_decode(&config.auth.api_key_sha256).map(|value| value.len()) != Some(32) {
+        bail!("auth.api_key_sha256 must be a 64-character SHA-256 hex digest");
+    }
+    Url::parse(&config.server.public_base_url)
+        .context("server.public_base_url must be an absolute URL")?;
+    Ok(config)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let config = read_config(&cli.config)?;
+    let bind: std::net::SocketAddr = config
+        .server
+        .bind
+        .parse()
+        .context("server.bind must be an IP socket address")?;
+    let state = Arc::new(AppState {
+        public_base_url: config.server.public_base_url.clone(),
+        config,
+        devices: DashMap::new(),
+        agent_tokens: DashMap::new(),
+        pairings: DashMap::new(),
+        bindings: DashMap::new(),
+        access_tokens: DashMap::new(),
+        refresh_tokens: DashMap::new(),
+        auth_codes: DashMap::new(),
+        oauth_clients: DashMap::new(),
+        pending: DashMap::new(),
+    });
+    let app = Router::new()
+        .route("/", get(root))
+        .route("/healthz", get(health))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(authorization_server),
+        )
+        .route("/oauth/register", post(oauth_register))
+        .route("/oauth/authorize", get(authorize_page).post(authorize))
+        .route("/oauth/token", post(oauth_token))
+        .route("/agent/register", post(agent_register))
+        .route("/agent/ws", get(agent_ws))
+        .route("/mcp", get(mcp_get).post(mcp))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    println!(
+        "Concur listening on {} (public {})",
+        listener.local_addr()?,
+        state.public_base_url
+    );
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_hash_config() {
+        let value = "[server]\nbind='127.0.0.1:1'\npublic_base_url='http://localhost:1'\n[auth]\nuser_id='u'\napi_key_sha256='nope'\n";
+        let path = std::env::temp_dir().join(format!("concur-config-{}.toml", Uuid::new_v4()));
+        std::fs::write(&path, value).unwrap();
+        assert!(read_config(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+}

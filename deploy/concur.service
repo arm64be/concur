@@ -8,8 +8,7 @@ Type=simple
 User=mel
 Group=mel
 WorkingDirectory=/opt/concur
-EnvironmentFile=/etc/concur.env
-ExecStart=/usr/bin/node /opt/concur/apps/server/dist/main.js
+ExecStart=/opt/concur/target/release/concur-server --config /etc/concur/server.toml
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
@@ -21,6 +20,7 @@ ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
+MemoryDenyWriteExecute=true
 
 [Install]
 WantedBy=multi-user.target

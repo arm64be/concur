@@ -1,0 +1,12 @@
+[server]
+bind = "127.0.0.1:8791"
+public_base_url = "http://127.0.0.1:8791"
+
+[auth]
+user_id = "your-user-id"
+api_key_sha256 = "replace-with-a-64-character-sha256-hex-digest"
+allowed_redirect_prefixes = [
+  "https://chatgpt.com/connector/oauth/",
+  "http://127.0.0.1:",
+  "http://localhost:",
+]

@@ -1,8 +1,0 @@
-{
-  "name": "@concur/server",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "@concur/protocol": "0.1.0"
-  }
-}

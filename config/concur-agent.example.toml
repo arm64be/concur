@@ -1,0 +1,12 @@
+[agent]
+server_url = "http://127.0.0.1:8791"
+api_key = "replace-with-your-concur-api-key"
+
+# Omit this to use the directory where concur-agent starts.
+# default_workdir = "/projects/example"
+
+# Omit this to use /bin/sh (or PowerShell on Windows).
+# shell = "/bin/zsh"
+
+# Setting this to true records acceptance of unrestricted machine access.
+informed_consent = false

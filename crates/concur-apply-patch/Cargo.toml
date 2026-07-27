@@ -1,0 +1,11 @@
+[package]
+name = "concur-apply-patch"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+
+[dependencies]
+anyhow.workspace = true
+
+[dev-dependencies]
+tempfile = "3.21"

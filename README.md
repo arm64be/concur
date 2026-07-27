@@ -19,8 +19,8 @@ Concur-side per-command approval prompts.
 - `concur_write_stdin(machine, session_id, chars?, yield_time_ms?, max_output_tokens?)`
 - `concur_apply_patch(machine, patch, workdir?)`
 
-`workdir` defaults to the directory where `concur-agent` starts, or the value
-passed with `--cwd`.
+`workdir` defaults to the directory where `concur-agent` starts, or
+`agent.default_workdir` in its TOML configuration.
 
 ## Architecture
 
@@ -39,14 +39,13 @@ ChatGPT.
 
 ## Development
 
-Requirements: Node.js 22 or newer, npm, and Codex CLI for the exact
-`apply_patch` runtime.
+Requirements: a current stable Rust toolchain.
 
 ```sh
-git clone --recurse-submodules https://github.com/arm64be/concur.git
+git clone https://github.com/arm64be/concur.git
 cd concur
-npm install
-npm test
+cargo test --workspace
+cargo build --workspace && python tests/e2e.py
 ```
 
 Create an API key and its server-side hash:
@@ -56,26 +55,26 @@ openssl rand -hex 32
 printf '%s' 'the-generated-key' | sha256sum
 ```
 
-Put only the SHA-256 hash in the server environment. Start the server:
+Copy the example TOML files and fill in their values:
 
 ```sh
-CONCUR_API_KEY_SHA256=... \
-CONCUR_USER_ID=local-user \
-PUBLIC_BASE_URL=http://127.0.0.1:8791 \
-npm run start:server
+cp config/concur-server.example.toml concur-server.toml
+cp config/concur-agent.example.toml concur-agent.toml
 ```
 
-Start an agent from the directory that should become its default working
-directory:
+Build and start the server and agent:
 
 ```sh
-CONCUR_SERVER=http://127.0.0.1:8791 \
-CONCUR_API_KEY=... \
-npm run start:agent
+cargo build --release --workspace
+./target/release/concur-server --config concur-server.toml
+./target/release/concur-agent --config concur-agent.toml
 ```
 
-The first run explains the full-access implications and requires an exact
-confirmation phrase before it registers or prints a pairing code.
+The agent defaults to the directory where it starts unless
+`agent.default_workdir` is set. When `agent.informed_consent` is false, startup
+explains the implications and requires the exact confirmation phrase before it
+registers or prints a pairing code. Setting it to true records that consent for
+unattended startup.
 
 ## ChatGPT web setup
 
@@ -89,22 +88,13 @@ Concur publishes protected-resource and OAuth authorization-server metadata.
 Its authorization page accepts the Concur API key, validates it server-side,
 and completes OAuth authorization code + PKCE for ChatGPT.
 
-## Codex vendoring
+## Minimal Codex-derived patch component
 
-`vendor/openai-codex` is pinned to a reviewed upstream commit. The Concur agent
-invokes Codex's standalone `--codex-run-as-apply-patch` entry point without
-starting or resuming a Codex thread. Tool schemas and interactive command
-session behavior mirror the corresponding Codex tools under `concur_*` names.
-
-Update the pinned source deliberately:
-
-```sh
-git submodule update --remote vendor/openai-codex
-npm test
-```
-
-The vendored project remains Apache-2.0 licensed. See its `LICENSE` and
-`NOTICE` files.
+Concur does not vendor or launch Codex. `crates/concur-apply-patch` contains only
+the patch grammar, context matching, and filesystem mutation behavior needed by
+`concur_apply_patch`. It is derived from the reviewed OpenAI Codex commit named
+in [NOTICE](NOTICE) and remains Apache-2.0 licensed. Everything else is native
+Concur Rust code.
 
 ## Security notes
 
@@ -118,5 +108,5 @@ The vendored project remains Apache-2.0 licensed. See its `LICENSE` and
 
 ## License
 
-Concur is MIT licensed. The pinned OpenAI Codex source retains its Apache-2.0
-license and notices.
+Concur is MIT licensed. The small Codex-derived patch crate is Apache-2.0; see
+[NOTICE](NOTICE).

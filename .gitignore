@@ -1,8 +1,6 @@
-node_modules/
-dist/
+/target/
+/node_modules/
+/dist/
 *.tsbuildinfo
-.env
-.env.*
-!.env.example
-coverage/
-concur-agent-state.json
+/concur-agent.toml
+/concur-server.toml
