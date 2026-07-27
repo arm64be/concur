@@ -1,0 +1,11 @@
+{
+  "name": "@concur/agent",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "concur-agent": "dist/main.js"
+  },
+  "dependencies": {
+    "@concur/protocol": "0.1.0"
+  }
+}

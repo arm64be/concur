@@ -1,0 +1,5 @@
+Concur vendors OpenAI Codex as a pinned Git submodule under vendor/openai-codex.
+That project is licensed under Apache License 2.0. Its LICENSE and NOTICE files
+remain in the vendored source tree. Concur's concur_apply_patch behavior invokes
+the vendored Codex runtime's --codex-run-as-apply-patch entry point and retains
+the upstream tool argument semantics.

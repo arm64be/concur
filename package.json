@@ -1,0 +1,36 @@
+{
+  "name": "concur-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b",
+    "check": "tsc -b --pretty false",
+    "test": "npm run build && node --import tsx --test tests/*.test.ts",
+    "start:server": "tsx apps/server/src/main.ts",
+    "start:agent": "tsx apps/agent/src/main.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "overrides": {
+    "@hono/node-server": "2.0.12"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "express": "5.2.1",
+    "ws": "8.21.1",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.0",
+    "@types/express": "5.0.6",
+    "@types/ws": "^8.18.1",
+    "tsx": "4.23.1",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,27 @@
+[Unit]
+Description=Concur ChatGPT machine connector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mel
+Group=mel
+WorkingDirectory=/opt/concur
+EnvironmentFile=/etc/concur.env
+ExecStart=/usr/bin/node /opt/concur/apps/server/dist/main.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
