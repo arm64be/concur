@@ -790,6 +790,31 @@ async fn dispatch(
     tool: &str,
     args: Map<String, Value>,
 ) -> Result<Value> {
+    let relay_timeout_ms = match tool {
+        "concur_exec_command" => args
+            .get("yield_time_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(10_000)
+            .clamp(250, 30_000)
+            .saturating_add(10_000),
+        "concur_write_stdin" => {
+            let has_input = args
+                .get("chars")
+                .and_then(Value::as_str)
+                .is_some_and(|chars| !chars.is_empty());
+            let (default, minimum, maximum) = if has_input {
+                (250, 250, 30_000)
+            } else {
+                (5_000, 5_000, 300_000)
+            };
+            args.get("yield_time_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(default)
+                .clamp(minimum, maximum)
+                .saturating_add(10_000)
+        }
+        _ => 60_000,
+    };
     let sender = state
         .devices
         .get(&binding.device_id)
@@ -808,12 +833,12 @@ async fn dispatch(
             .into(),
         ))
         .map_err(|_| anyhow!("Machine '{}' is offline.", binding.alias))?;
-    match timeout(std::time::Duration::from_secs(60), rx).await {
+    match timeout(std::time::Duration::from_millis(relay_timeout_ms), rx).await {
         Ok(Ok(Ok(value))) => Ok(value),
         Ok(Ok(Err(error))) => bail!(error),
         _ => {
             state.pending.remove(&request_id);
-            bail!("{tool} timed out after 60 seconds");
+            bail!("{tool} relay timed out after {relay_timeout_ms} milliseconds");
         }
     }
 }
@@ -839,7 +864,7 @@ struct ToolHints {
 }
 
 fn tool_definitions() -> Vec<Value> {
-    vec![
+    let mut tools = vec![
         tool(
             "concur_open_machine",
             "Open an enrolled Concur machine",
@@ -879,8 +904,8 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "concur_exec_command",
             "Run a command on a Concur machine",
-            "Run a shell command with informed-consent full access, returning output or a session ID. Use the connectionId returned by concur_open_machine.",
-            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "cmd":{"type":"string"}, "workdir":{"type":"string"}, "shell":{"type":"string"}, "login":{"type":"boolean"}, "tty":{"type":"boolean"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["connection_id","machine","cmd"], "additionalProperties":false }),
+            "Run a shell command with informed-consent full access. Completed calls contain exit_code; running calls instead contain session_id for concur_write_stdin. Set tty=true for interactive stdin. Use the connectionId returned by concur_open_machine.",
+            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "cmd":{"type":"string","description":"Shell command to execute."}, "workdir":{"type":"string","description":"Working directory for the command. Defaults to the agent startup directory."}, "shell":{"type":"string","description":"Shell binary to launch. Defaults to the configured agent shell."}, "login":{"type":"boolean","description":"True runs the shell with login semantics; false disables them. Defaults to true."}, "tty":{"type":"boolean","description":"True allocates a PTY; false or omitted uses plain pipes."}, "yield_time_ms":{"type":"number","description":"Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms (10000-30000 ms on Windows)."}, "max_output_tokens":{"type":"number","description":"Output token budget. Defaults to 10000 tokens; larger requests may be capped."} }, "required":["connection_id","machine","cmd"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
                 destructive: true,
@@ -891,8 +916,8 @@ fn tool_definitions() -> Vec<Value> {
         tool(
             "concur_write_stdin",
             "Write to a Concur command session",
-            "Write characters to or poll an ongoing command session on an open machine. Use the connectionId returned by concur_open_machine.",
-            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "session_id":{"type":"number"}, "chars":{"type":"string"}, "yield_time_ms":{"type":"number"}, "max_output_tokens":{"type":"number"} }, "required":["connection_id","machine","session_id"], "additionalProperties":false }),
+            "Poll a running command, write characters to a tty=true session, or send Ctrl-C to any session. A returned session_id means it is still running; a returned exit_code means it is complete. Use the connectionId returned by concur_open_machine.",
+            json!({ "type":"object", "properties": { "connection_id":{"type":"string"}, "machine":{"type":"string"}, "session_id":{"type":"number","description":"Identifier of the running command session."}, "chars":{"type":"string","description":"Characters to write. Defaults to empty, which polls without writing."}, "yield_time_ms":{"type":"number","description":"Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."}, "max_output_tokens":{"type":"number","description":"Output token budget. Defaults to 10000 tokens; larger requests may be capped."} }, "required":["connection_id","machine","session_id"], "additionalProperties":false }),
             ToolHints {
                 read_only: false,
                 destructive: true,
@@ -912,7 +937,32 @@ fn tool_definitions() -> Vec<Value> {
                 idempotent: false,
             },
         ),
-    ]
+    ];
+    let output_schema = json!({
+        "type": "object",
+        "properties": {
+            "chunk_id": { "type": "string", "description": "Chunk identifier included when the response reports one." },
+            "wall_time_seconds": { "type": "number", "description": "Elapsed wall time spent waiting for output in seconds." },
+            "exit_code": { "type": "number", "description": "Process exit code when the command finished during this call." },
+            "session_id": { "type": "number", "description": "Session identifier to pass to concur_write_stdin when the process is still running." },
+            "original_token_count": { "type": "number", "description": "Approximate token count before output truncation." },
+            "output": { "type": "string", "description": "Command output text, possibly truncated." }
+        },
+        "required": ["wall_time_seconds", "output"],
+        "additionalProperties": false
+    });
+    for definition in &mut tools {
+        if matches!(
+            definition.get("name").and_then(Value::as_str),
+            Some("concur_exec_command" | "concur_write_stdin")
+        ) {
+            definition
+                .as_object_mut()
+                .expect("tool definition is an object")
+                .insert("outputSchema".into(), output_schema.clone());
+        }
+    }
+    tools
 }
 
 fn tool(
@@ -1066,5 +1116,20 @@ mod tests {
         std::fs::write(&path, value).unwrap();
         assert!(read_config(&path).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn shell_tools_publish_codex_output_contract() {
+        let definitions = tool_definitions();
+        for name in ["concur_exec_command", "concur_write_stdin"] {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition["name"] == name)
+                .unwrap();
+            let schema = &definition["outputSchema"];
+            assert_eq!(schema["required"], json!(["wall_time_seconds", "output"]));
+            assert!(schema["properties"].get("exit_code").is_some());
+            assert!(schema["properties"].get("session_id").is_some());
+        }
     }
 }

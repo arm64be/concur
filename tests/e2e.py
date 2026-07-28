@@ -99,12 +99,26 @@ def main():
             assert definitions["concur_open_machine"]["annotations"]["readOnlyHint"] is True
             assert definitions["concur_apply_patch"]["annotations"]["openWorldHint"] is False
             assert definitions["concur_exec_command"]["annotations"]["openWorldHint"] is True
+            assert definitions["concur_exec_command"]["outputSchema"] == definitions["concur_write_stdin"]["outputSchema"]
+            assert definitions["concur_exec_command"]["outputSchema"]["required"] == ["wall_time_seconds", "output"]
             opened = rpc("tools/call", {"name": "concur_open_machine", "arguments": {"device": "workstation", "alias": "studio"}})
             opened_json = json.dumps(opened)
             assert "environment_context" in opened_json
             connection_id = opened["structuredContent"]["connectionId"]
             common = {"connection_id": connection_id, "machine": "studio"}
-            assert str(workdir) in json.dumps(rpc("tools/call", {"name": "concur_exec_command", "arguments": {**common, "cmd": "pwd"}}))
+            executed = rpc("tools/call", {"name": "concur_exec_command", "arguments": {**common, "cmd": "pwd"}})
+            assert str(workdir) in json.dumps(executed)
+            assert executed["structuredContent"]["exit_code"] == 0
+            assert "session_id" not in executed["structuredContent"]
+            assert "running" not in executed["structuredContent"]
+            assert "exitCode" not in executed["structuredContent"]
+            running = rpc("tools/call", {"name": "concur_exec_command", "arguments": {**common, "cmd": "sleep 0.5; printf relay-done", "login": False, "yield_time_ms": 250}})
+            session_id = running["structuredContent"]["session_id"]
+            assert "exit_code" not in running["structuredContent"]
+            completed = rpc("tools/call", {"name": "concur_write_stdin", "arguments": {**common, "session_id": session_id, "yield_time_ms": 5000}})
+            assert completed["structuredContent"]["exit_code"] == 0
+            assert "session_id" not in completed["structuredContent"]
+            assert completed["structuredContent"]["output"] == "relay-done"
             patch = "*** Begin Patch\n*** Add File: proof.txt\n+rust end-to-end proof\n*** End Patch\n"
             rpc("tools/call", {"name": "concur_apply_patch", "arguments": {**common, "patch": patch}})
             assert (workdir / "proof.txt").read_text() == "rust end-to-end proof\n"

@@ -2,6 +2,12 @@ The `crates/concur-apply-patch` grammar markers and sequence-matching behavior
 are derived from OpenAI Codex's Apache-2.0 `codex-rs/apply-patch` crate at
 commit fbe65995bbcd4da249cfdafe0300ac3cb2cb3b3c.
 
+The `apps/agent/src/shell.rs` unified-exec lifecycle, capped head/tail buffering,
+and output truncation behavior are derived from OpenAI Codex's Apache-2.0
+`codex-rs/core/src/unified_exec`, `codex-rs/utils/pty`, and
+`codex-rs/utils/string` components at commit
+f6160ca5b3da580616883e9039f0e76ad359d515.
+
 Copyright 2025 OpenAI
 
 Licensed under the Apache License, Version 2.0. You may obtain a copy at

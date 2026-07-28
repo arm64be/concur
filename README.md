@@ -24,6 +24,20 @@ Concur-side per-command approval prompts.
 `workdir` defaults to the directory where `concur-agent` starts, or
 `agent.default_workdir` in its TOML configuration.
 
+### Codex shell parity
+
+The agent implements the observable Codex unified-exec contract without
+launching Codex: plain pipes by default, a real PTY when `tty=true`, process
+group interruption with Ctrl-C, independent exit/output tracking, bounded
+head-and-tail output, Codex's noninteractive environment normalization, and
+the same optional result fields. A running call contains `session_id` and omits
+`exit_code`; a completed call contains `exit_code` and omits `session_id`.
+
+The behavior was compared against OpenAI Codex commit
+[`f6160ca5`](https://github.com/openai/codex/commit/f6160ca5b3da580616883e9039f0e76ad359d515).
+Concur intentionally does not reproduce Codex sandbox or approval policy: the
+agent's documented contract is informed-consent full access.
+
 ## Architecture
 
 ```text
@@ -127,13 +141,15 @@ Concur publishes protected-resource and OAuth authorization-server metadata.
 Its authorization page accepts the Concur API key, validates it server-side,
 and completes OAuth authorization code + PKCE for ChatGPT.
 
-## Minimal Codex-derived patch component
+## Minimal Codex-derived components
 
 Concur does not vendor or launch Codex. `crates/concur-apply-patch` contains only
 the patch grammar, context matching, and filesystem mutation behavior needed by
-`concur_apply_patch`. It is derived from the reviewed OpenAI Codex commit named
-in [NOTICE](NOTICE) and remains Apache-2.0 licensed. Everything else is native
-Concur Rust code.
+`concur_apply_patch`. The agent shell runtime contains only the process/session,
+PTY, buffering, and truncation behavior needed to match Codex unified exec. Both
+are derived from the reviewed OpenAI Codex commits named in [NOTICE](NOTICE) and
+remain Apache-2.0 licensed; Concur does not include the Codex agent, sandbox, or
+approval engine.
 
 ## Security notes
 
@@ -151,5 +167,5 @@ Concur Rust code.
 
 ## License
 
-Concur is MIT licensed. The small Codex-derived patch crate is Apache-2.0; see
+Concur is MIT licensed. The small Codex-derived components are Apache-2.0; see
 [NOTICE](NOTICE).
